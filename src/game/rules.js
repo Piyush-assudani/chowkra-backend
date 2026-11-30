@@ -33,20 +33,14 @@ export function makeRules(overrides = {}) {
 /** Game table presets (all on 5x5 Chowkra Bara). */
 export const VARIANTS = Object.freeze({
   classic: {},
+  // Quick tables play by the full rules (kill gate, Pakka, Winner Ghar); only size and clock differ.
   quick: {
     piecesPerPlayer: 2,
     maxOutBeforeFirstFinish: 2,
-    killRequiredForInnerRing: false,
-    pakkaEnabled: false,
-    jailOnFirstWin: false,
     turnSeconds: 12,
   },
   quick4: {
     piecesPerPlayer: 4,
-    maxOutBeforeFirstFinish: 4,
-    killRequiredForInnerRing: false,
-    pakkaEnabled: false,
-    jailOnFirstWin: false,
     turnSeconds: 12,
   },
   blitz: {

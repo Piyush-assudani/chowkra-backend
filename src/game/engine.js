@@ -240,12 +240,17 @@ export function legalMoves(state, seat, value) {
     moves.push({ id: nextId++, ...mv, kills, cell });
   };
 
+  // Rotate / Stay belongs ONLY to the player's last unfinished goti.
+  const isLastGoti = player.pieces.filter((p) => p !== spec.finish).length === 1;
+
   const pushResolved = (baseMv, res) => {
     if (!res) return;
+    // Leaving a Winner Ghar trap may still wrap — that is the escape move itself, not a Rotate choice.
     if (!res.overshoot) {
       pushMove({ ...baseMv, to: res.to, breaksJail: res.breaksJail });
       return;
     }
+    if (!isLastGoti) return; // everyone else needs a throw that fits
     const mode = player.innerMode?.[baseMv.piece] ?? null;
     if (mode === 'stay') return;
     const isPakka = baseMv.kind === 'pakka_move';
@@ -349,10 +354,25 @@ export function legalMoves(state, seat, value) {
   // 2. Pair / Triple options ONLY inside the inner ring (from > spec.outerLast && from < spec.finish).
   // Outer-ring pieces always move separately as singles (no pair_soft, pair_pakka, triple_soft, or triple_pakka).
   if (rules.pakkaEnabled) {
-    const pushGroupInnerMove = (pcs, from, kind, createsPakka, res) => {
-      if (!res || res.to <= spec.outerLast || res.to > spec.finish) return;
-      if (createsPakka && res.to >= spec.finish) return;
-      if (res.overshoot && pcs.some((p) => player.innerMode?.[p] === 'stay')) return;
+    // Binding a Pakka uses the throw but does not move: it walks from the next throw onwards.
+    const pushBind = (pcs, from, kind) => {
+      moves.push({
+        id: nextId++,
+        piece: pcs[0],
+        groupPieces: pcs,
+        kind,
+        from,
+        to: from,
+        breaksJail: false,
+        createsPakka: true,
+        kills: 0,
+        cell: cellFor(seat, from),
+      });
+    };
+
+    const pushGroupInnerMove = (pcs, from, kind, res) => {
+      // A group is never the "last goti", so groups never rotate.
+      if (!res || res.overshoot || res.to <= spec.outerLast || res.to > spec.finish) return;
       pushMove({
         piece: pcs[0],
         groupPieces: pcs,
@@ -360,8 +380,7 @@ export function legalMoves(state, seat, value) {
         from,
         to: res.to,
         breaksJail: res.breaksJail,
-        createsPakka,
-        ...(res.overshoot ? { innerAction: 'rotate' } : {}),
+        createsPakka: false,
       });
     };
 
@@ -372,16 +391,16 @@ export function legalMoves(state, seat, value) {
       if (pcs.length >= 2 && value % 2 === 0) {
         const pair = [pcs[0], pcs[1]];
         const res = resolveStep(from, value / 2, player, rules, spec, ghar, trapIdx, 2);
-        pushGroupInnerMove(pair, from, 'pair_soft', false, res);
-        pushGroupInnerMove(pair, from, 'pair_pakka', true, res);
+        pushGroupInnerMove(pair, from, 'pair_soft', res);
+        pushBind(pair, from, 'pair_pakka');
       }
 
       // Same as double: when 3 pieces share an inner-ring square on roll 3 (value % 3 === 0), allow Soft Triple or Bind Pakka Triple
       if (pcs.length >= 3 && value % 3 === 0) {
         const tri = [pcs[0], pcs[1], pcs[2]];
         const res = resolveStep(from, value / 3, player, rules, spec, ghar, trapIdx, 3);
-        pushGroupInnerMove(tri, from, 'triple_soft', false, res);
-        pushGroupInnerMove(tri, from, 'triple_pakka', true, res);
+        pushGroupInnerMove(tri, from, 'triple_soft', res);
+        pushBind(tri, from, 'triple_pakka');
       }
     }
 
@@ -397,9 +416,7 @@ export function legalMoves(state, seat, value) {
         seenPakkaPos.add(gid);
         const singlesHere = singleByPos.get(pos) ?? [];
         if (!singlesHere.length) return;
-        const tri = [...grp, singlesHere[0]];
-        const res = resolveStep(pos, value / 3, player, rules, spec, ghar, trapIdx, 3);
-        pushGroupInnerMove(tri, pos, 'triple_pakka', true, res);
+        pushBind([...grp, singlesHere[0]], pos, 'triple_pakka');
       });
     }
   }
@@ -522,6 +539,8 @@ export function move(state, seat, moveArg) {
     player.nextPakkaId = newId + 1;
     for (const p of mv.groupPieces) player.pakka[p] = newId;
     events.push({ type: 'pakkaFormed', seat, pieces: [...mv.groupPieces], size: mv.groupPieces.length, at: mv.to });
+    endTurn(state, events, extra);
+    return events;
   }
 
   for (const p of mv.groupPieces) {
@@ -551,7 +570,9 @@ export function move(state, seat, moveArg) {
     for (const vs of victimSeats) {
       const vp = state.players[vs];
       const hasActiveOnBoard = vp.pieces.some((pos) => pos > 0 && pos < spec.finish);
-      if (vp.hasKilled && !hasActiveOnBoard) {
+      // Once any goti has reached the centre the inner gate stays open for good.
+      const hasFinished = vp.pieces.includes(spec.finish);
+      if (vp.hasKilled && !hasActiveOnBoard && !hasFinished) {
         vp.hasKilled = false;
         events.push({ type: 'killReset', seat: vs });
       }

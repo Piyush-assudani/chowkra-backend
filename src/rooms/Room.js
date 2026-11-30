@@ -121,6 +121,17 @@ export class Room {
     if (!this.humans.some((m) => !m.left) || this.humans.length === 0) this.destroy();
   }
 
+  /** Same device came back. Pass & play owns several seats, so all of them are restored. */
+  reconnect(playerId, socketId) {
+    for (const m of Object.values(this.members)) {
+      if (m.playerId !== playerId || m.left) continue;
+      m.socketId = socketId;
+      m.connected = true;
+    }
+    clearTimeout(this.emptyTimer);
+    this.broadcast();
+  }
+
   disconnected(playerId) {
     for (const m of Object.values(this.members)) {
       if (m.playerId === playerId) m.connected = false;
@@ -135,7 +146,7 @@ export class Room {
       clearTimeout(this.emptyTimer);
       this.emptyTimer = setTimeout(() => {
         if (!this.humans.some((m) => m.connected)) this.destroy();
-      }, 120_000);
+      }, 10 * 60_000);
     }
   }
 

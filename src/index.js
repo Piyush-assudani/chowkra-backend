@@ -240,16 +240,9 @@ export function createServer({ dbPath, corsOrigins } = {}) {
       sockets.get(id).add(socket);
 
       const room = rooms.roomOf(id);
-      if (room && room.mode !== 'local') {
-        const m = room.memberByPlayer(id);
-        if (m) {
-          m.socketId = socket.id;
-          m.connected = true;
-          socket.join(`room:${room.code}`);
-          room.broadcast();
-        }
-      } else if (room) {
+      if (room && room.memberByPlayer(id)) {
         socket.join(`room:${room.code}`);
+        room.reconnect(id, socket.id);
       }
       const nextToken = signJwt({ sub: id, uid: u.user_id }, jwtSecret);
       ok(ack, {

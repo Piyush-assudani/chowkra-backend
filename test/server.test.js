@@ -427,3 +427,22 @@ test('Migrates legacy v1 SQLite database preserving user balances and transactio
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('pass & play survives a network drop: every seat comes back, room is not dropped', async () => {
+  const a = client();
+  const h = await call(a, 'hello', { name: 'Local' });
+  const r = await call(a, 'room:local', { names: ['A', 'B', 'C'] });
+  assert.ok(r.ok);
+  a.close();
+  await new Promise((res) => setTimeout(res, 100));
+  const room = srv.rooms.rooms.get(r.room.code);
+  assert.ok(Object.values(room.members).every((m) => !m.connected));
+
+  const a2 = client();
+  await call(a2, 'hello', { token: h.token });
+  assert.ok(Object.values(room.members).every((m) => m.connected), 'all pass & play seats reconnected');
+  const roll = await call(a2, 'game:roll', {});
+  assert.ok(roll.ok, roll.message);
+  await call(a2, 'room:leave', {});
+  a2.close();
+});

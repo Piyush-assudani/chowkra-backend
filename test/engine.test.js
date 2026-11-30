@@ -92,11 +92,19 @@ test('video rules (20.13.14 & 14.19.34): Pakka Judwa only in inner ring, moves o
   const pakkaChoice = mv2.find((m) => m.kind === 'pair_pakka');
   const softChoice = mv2.find((m) => m.kind === 'pair_soft');
   assert.ok(pakkaChoice && softChoice);
-  assert.equal(pakkaChoice.to, 18, 'roll 2 moves pair 1 square');
+  assert.equal(pakkaChoice.to, 17, 'binding does not move');
+  assert.equal(softChoice.to, 18, 'soft pair walks immediately');
 
   roll(g, 0, R(2));
-  move(g, 0, { moveId: pakkaChoice.id });
-  assert.deepEqual(g.players[0].pieces.slice(0, 2), [18, 18]);
+  const bindEv = move(g, 0, { moveId: pakkaChoice.id });
+  assert.ok(!bindEv.some((e) => e.type === 'move'), 'no movement on the binding throw');
+  assert.deepEqual(g.players[0].pieces.slice(0, 2), [17, 17]);
+  assert.equal(g.turn, 2);
+  g.turn = 0;
+  const walk = legalMoves(g, 0, 2).find((m) => m.kind === 'pakka_move');
+  roll(g, 0, R(2));
+  move(g, 0, { moveId: walk.id });
+  assert.deepEqual(g.players[0].pieces.slice(0, 2), [18, 18], 'pakka walks from the next throw');
   assert.equal(g.players[0].pakka[0], g.players[0].pakka[1]);
   assert.ok(g.players[0].pakka[0] > 0);
 
@@ -259,7 +267,7 @@ test('video rule (10.32.24): losing all active pieces on board resets hasKilled 
 test('video rule (10.32.26): inner-ring overshoot offers Rotate vs Stay on first choice and locks selection', () => {
   const g1 = createGame([0, 2]);
   g1.players[0].hasKilled = true;
-  g1.players[0].pieces = [22, 0, 0, 0];
+  g1.players[0].pieces = [22, FINISH, FINISH, FINISH];
   const firstOvershoot = legalMoves(g1, 0, 3).filter((m) => m.piece === 0);
   const rotMv = firstOvershoot.find((m) => m.innerAction === 'rotate');
   const stayMv = firstOvershoot.find((m) => m.innerAction === 'stay');
@@ -281,7 +289,7 @@ test('video rule (10.32.26): inner-ring overshoot offers Rotate vs Stay on first
   // Choosing Stay locks piece so it can never rotate on future overshoots
   const g2 = createGame([0, 2]);
   g2.players[0].hasKilled = true;
-  g2.players[0].pieces = [22, 0, 0, 0];
+  g2.players[0].pieces = [22, FINISH, FINISH, FINISH];
   const stayChoice = legalMoves(g2, 0, 3).find((m) => m.piece === 0 && m.innerAction === 'stay');
   roll(g2, 0, R(3));
   move(g2, 0, { moveId: stayChoice.id });
@@ -302,10 +310,10 @@ test('audio (10.31.21 / 07.25.04): Triple mirrors Double in inner ring (triple_s
   const softTri = mvs.find((m) => m.kind === 'triple_soft');
   const triMv = mvs.find((m) => m.kind === 'triple_pakka');
   assert.ok(softTri && softTri.to === 18 && !softTri.createsPakka, 'triple_soft moves 3 un-fused 1 step');
-  assert.ok(triMv && triMv.to === 18 && triMv.createsPakka, 'triple_pakka binds 3 and moves 1 step');
+  assert.ok(triMv && triMv.to === 17 && triMv.createsPakka, 'triple_pakka binds 3 without moving');
   roll(g, 0, R(3));
   move(g, 0, { moveId: triMv.id });
-  assert.deepEqual(g.players[0].pieces.slice(0, 3), [18, 18, 18]);
+  assert.deepEqual(g.players[0].pieces.slice(0, 3), [17, 17, 17]);
 
   // Enemy single cannot kill Pakka Triple, and Pakka Triple does not kill enemy single
   const c18 = cellFor(0, 18);
@@ -320,12 +328,14 @@ test('audio (10.31.21 / 07.25.04): Triple mirrors Double in inner ring (triple_s
   assert.equal(mvAt18.to, 18, 'triple moves 1 on 3 (17 -> 18)');
 });
 
-test('audio (07.25.07): Quick 4-piece preset configures 4 unlocked pieces with fast 12s turns', async () => {
+test('Quick 4-piece preset: full rules with fast 12s turns', async () => {
   const { VARIANTS } = await import('../src/game/rules.js');
   const g = createGame([0, 2], VARIANTS.quick4);
   assert.equal(g.players[0].pieces.length, 4);
-  assert.equal(g.rules.maxOutBeforeFirstFinish, 4);
-  assert.equal(g.rules.killRequiredForInnerRing, false);
+  assert.equal(g.rules.maxOutBeforeFirstFinish, 3, '4th goti stays locked in Quick too');
+  assert.equal(g.rules.killRequiredForInnerRing, true);
+  assert.equal(g.rules.pakkaEnabled, true);
+  assert.equal(g.rules.jailOnFirstWin, true);
   assert.equal(g.rules.turnSeconds, 12);
 });
 
@@ -365,4 +375,45 @@ test('video (10.32.32): soft pair cannot kill 1 single, kills 2 separated enemy 
   g3.players[2].pakka = [1, 1, 0, 0];
   const pairSoftOnPakka = legalMoves(g3, 0, 4).find((m) => m.kind === 'pair_soft' && m.to === 19);
   assert.equal(pairSoftOnPakka.kills, 0, 'pair_soft cannot kill enemy Pakka Double');
+});
+
+test('client: Rotate is offered only to the last unfinished goti', () => {
+  const g = createGame([0, 2]);
+  g.players[0].hasKilled = true;
+  g.players[0].pieces = [22, 0, FINISH, FINISH];
+  assert.equal(legalMoves(g, 0, 3).filter((m) => m.piece === 0).length, 0, 'two gotis left: no rotate, no stay');
+  g.players[0].pieces = [22, 22, FINISH, FINISH];
+  assert.ok(legalMoves(g, 0, 8).every((m) => !m.innerAction), 'a pair never rotates');
+  g.players[0].pieces = [22, FINISH, FINISH, FINISH];
+  assert.ok(legalMoves(g, 0, 3).some((m) => m.innerAction === 'rotate'));
+});
+
+test('Quick bot games finish cleanly with full rules', async () => {
+  const { VARIANTS } = await import('../src/game/rules.js');
+  for (const v of ['quick', 'quick4']) {
+    for (let n = 0; n < 30; n++) {
+      const g = createGame([0, 1, 2, 3], VARIANTS[v]);
+      let steps = 0;
+      while (g.phase !== 'ended' && steps++ < 40000) {
+        if (g.phase === 'roll' || g.phase === 'jail') roll(g, g.turn);
+        else move(g, g.turn, chooseMove(g, g.turn));
+      }
+      assert.equal(g.phase, 'ended', `${v} game #${n} stalled`);
+    }
+  }
+});
+
+test('client: once a goti is home, losing the rest does not close the inner gate', () => {
+  const g = createGame([0, 2]);
+  g.players[0].hasKilled = true;
+  g.players[0].pieces = [FINISH, 5, 0, 0];
+  const c5 = cellFor(0, 5);
+  const idx2 = PATHS[2].findIndex(([r, c]) => r === c5[0] && c === c5[1]);
+  g.players[2].pieces = [idx2 - 1, 0, 0, 0];
+  g.turn = 2;
+  roll(g, 2, R(1));
+  const ev = move(g, 2, 0);
+  assert.equal(g.players[0].pieces[1], 0, 'the goti was killed');
+  assert.equal(g.players[0].hasKilled, true);
+  assert.ok(!ev.some((e) => e.type === 'killReset'));
 });
