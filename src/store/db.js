@@ -163,6 +163,7 @@ export class Store {
       ['users', "ban_reason TEXT NOT NULL DEFAULT ''"],
       ['users', "app_version TEXT NOT NULL DEFAULT ''"],
       ['users', 'updated_at INTEGER NOT NULL DEFAULT 0'],
+      ['users', "google_sub TEXT NOT NULL DEFAULT ''"],
       ['transactions', 'balance_after INTEGER NOT NULL DEFAULT 0'],
       ['transactions', "ref_id TEXT NOT NULL DEFAULT ''"],
     ]) {
@@ -422,6 +423,22 @@ export class Store {
 
   byReferral(code) {
     return this.stmt('SELECT * FROM users WHERE referral = ?').get(String(code ?? '').trim().toUpperCase()) ?? null;
+  }
+
+  getByGoogleSub(sub) {
+    if (!sub) return null;
+    return this.stmt('SELECT * FROM users WHERE google_sub = ? LIMIT 1').get(String(sub)) ?? null;
+  }
+
+  linkGoogle(playerId, sub, email) {
+    this.stmt('UPDATE users SET google_sub = ?, email = CASE WHEN ? != \'\' THEN ? ELSE email END, updated_at = ? WHERE player_id = ?')
+      .run(String(sub), email ?? '', email ?? '', Date.now(), playerId);
+    return this.get(playerId);
+  }
+
+  referralCount(code) {
+    if (!code) return 0;
+    return this.stmt('SELECT COUNT(*) AS n FROM users WHERE referred_by = ?').get(code)?.n ?? 0;
   }
 
   setReferredBy(playerId, code) {

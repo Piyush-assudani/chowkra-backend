@@ -538,3 +538,36 @@ test('adversarial chaos & CORS: permissive Origin headers, malformed types, SQLi
   assert.equal(delRes.ok, true);
   chaos.close();
 });
+
+test('referral count shows on the referrer profile', async () => {
+  const a = client('10.9.0.1'), b = client('10.9.0.2');
+  const ha = await call(a, 'hello', { name: 'Ref A' });
+  assert.equal(ha.profile.referralCount, 0);
+  assert.equal(ha.profile.googleLinked, false);
+  await call(b, 'hello', { name: 'Ref B' });
+  const r = await call(b, 'reward:referral', { code: ha.profile.referral });
+  assert.ok(r.ok);
+  const pa = await call(a, 'profile:get', {});
+  assert.equal(pa.profile.referralCount, 1);
+  a.close(); b.close();
+});
+
+test('google sign-in is rejected cleanly when not configured', async () => {
+  const a = client('10.9.0.3');
+  await call(a, 'hello', { name: 'G' });
+  const r = await call(a, 'auth:google', { idToken: 'x'.repeat(40) });
+  assert.equal(r.ok, false);
+  assert.equal(r.code, 'GOOGLE_OFF');
+  a.close();
+});
+
+test('hello with an empty token starts a fresh guest even if the handshake had an old token', async () => {
+  const a = client('10.9.0.4');
+  const h = await call(a, 'hello', { name: 'Old' });
+  a.close();
+  const b = connect(url, { transports: ['websocket'], forceNew: true, auth: { token: h.token }, extraHeaders: { 'x-forwarded-for': '10.9.0.5' } });
+  const fresh = await call(b, 'hello', { token: '', name: 'New' });
+  assert.ok(fresh.ok);
+  assert.notEqual(fresh.profile.userId, h.profile.userId);
+  b.close();
+});

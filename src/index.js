@@ -8,6 +8,30 @@ import { Server } from 'socket.io';
 import { GameError } from './game/engine.js';
 import { VARIANTS } from './game/rules.js';
 import { DAILY_REWARDS, QUICK_CHATS, SPIN_PRIZES, STAKES, adReward, applyReferral, claimDaily, publicProfile, spin, spinDouble } from './economy.js';
+
+const GOOGLE_CLIENT_IDS = (process.env.GOOGLE_CLIENT_IDS ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+
+/** Verifies a Google ID token with Google and checks it was issued for one of our client IDs. */
+async function verifyGoogleIdToken(idToken) {
+  if (!GOOGLE_CLIENT_IDS.length) {
+    throw new GameError('GOOGLE_OFF', 'Google sign-in is not set up on this server yet');
+  }
+  let info;
+  try {
+    const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`, {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error(`tokeninfo ${res.status}`);
+    info = await res.json();
+  } catch {
+    throw new GameError('GOOGLE_BAD', 'Could not verify your Google account — please try again');
+  }
+  const issOk = info.iss === 'accounts.google.com' || info.iss === 'https://accounts.google.com';
+  if (!issOk || !GOOGLE_CLIENT_IDS.includes(info.aud) || !info.sub || Number(info.exp) * 1000 < Date.now()) {
+    throw new GameError('GOOGLE_BAD', 'Could not verify your Google account — please try again');
+  }
+  return { sub: String(info.sub), email: info.email_verified === 'true' || info.email_verified === true ? String(info.email ?? '') : '' };
+}
 import { Store } from './store/db.js';
 import { publicId } from './rooms/Room.js';
 import { RoomManager } from './rooms/RoomManager.js';
@@ -339,6 +363,30 @@ export function createServer({ dbPath, corsOrigins } = {}) {
       const r = adReward(store, me.playerId, safeReqId(reqId), cache);
       ok(ack, { ...r, profile: rewardProfile() });
     }, { bucket: 'reward', limit: 20, windowMs: 60_000 }));
+
+    socket.on('auth:google', guard(({ idToken }, ack) => {
+      if (typeof idToken !== 'string' || idToken.length < 20 || idToken.length > 4096) {
+        throw new GameError('BAD_INPUT', 'Google sign-in failed — please try again');
+      }
+      verifyGoogleIdToken(idToken)
+        .then((g) => {
+          const existing = store.getByGoogleSub(g.sub);
+          let target;
+          if (existing && existing.player_id !== me.playerId) {
+            // This Google account already owns a player: switch this device to it.
+            target = existing;
+          } else {
+            target = store.linkGoogle(me.playerId, g.sub, g.email);
+          }
+          cache.del?.(`u:${target.player_id}`);
+          ok(ack, {
+            token: signJwt({ sub: target.player_id, uid: target.user_id }, jwtSecret),
+            switched: target.player_id !== me.playerId,
+            profile: publicProfile(target, store),
+          });
+        })
+        .catch((err) => fail(ack, err));
+    }, { bucket: 'auth', limit: 10, windowMs: 60_000 }));
 
     socket.on('reward:referral', guard(({ code, reqId }, ack) => {
       const cleanCode = typeof code === 'string' ? code.trim().toUpperCase().slice(0, 16) : '';
