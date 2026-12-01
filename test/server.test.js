@@ -446,3 +446,95 @@ test('pass & play survives a network drop: every seat comes back, room is not dr
   await call(a2, 'room:leave', {});
   a2.close();
 });
+
+test('load safety: many players behind one IP all connect, and a failing timer cannot crash the server', async () => {
+  const many = Array.from({ length: 60 }, () => client('203.0.113.77'));
+  const hellos = await Promise.all(many.map((s, i) => call(s, 'hello', { name: `Nat${i}` })));
+  assert.ok(hellos.every((h) => h.ok), 'shared-IP players are not rejected');
+
+  const r = await call(many[0], 'room:bots', { players: 2 });
+  const room = srv.rooms.rooms.get(r.room.code);
+  room.autoAct = () => { throw new Error('boom'); };
+  const quiet = console.error;
+  console.error = () => {};
+  room.game.turn = room.seats[1];
+  room.clearTurnTimer();
+  room.scheduleTurn([]);
+  await new Promise((res) => setTimeout(res, 1600));
+  console.error = quiet;
+  assert.ok((await call(many[1], 'profile:get', {})).ok, 'server still answering');
+
+  await call(many[0], 'room:leave', {});
+  many.forEach((s) => s.close());
+});
+
+test('scheduled backup runs without blocking and produces a valid database', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'chowkra-bg-'));
+  const file = await srv.backup.runBackupInBackground(dir);
+  assert.ok(BackupManager.verifyBackup(file));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('adversarial chaos & CORS: permissive Origin headers, malformed types, SQLi/XSS inputs, and RBAC denial', async () => {
+  // 1. Browser Origin requests & OPTIONS preflight work without restrictive CORS blocking
+  const preflight = await fetch(`${url}/health`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://web.chauwaastha.cloud' },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://web.chauwaastha.cloud');
+
+  // 2. Malformed HTTP JSON returns structured 400 instead of leaking stack trace
+  const badJsonRes = await fetch(`${url}/api/admin/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{"username": bad json',
+  });
+  assert.equal(badJsonRes.status, 400);
+  const badJsonBody = await badJsonRes.json();
+  assert.equal(badJsonBody.code, 'BAD_JSON');
+
+  // 3. Unauthenticated admin endpoints deny cleanly
+  const unauthOps = await fetch(`${url}/api/admin/ops`);
+  assert.equal(unauthOps.status, 401);
+
+  // 4. Chaotic socket payloads / SQLi / wrong types never crash server or bypass validation
+  const chaos = client();
+  const hc = await call(chaos, 'hello', {
+    name: "'; DROP TABLE users;--",
+    avatar: 'not-an-int',
+    appVersion: '1.0.0',
+  });
+  assert.equal(hc.ok, true);
+  assert.ok(hc.profile.name.length <= 16);
+
+  const sqliRef = await call(chaos, 'reward:referral', { code: "' OR '1'='1", reqId: 12345 });
+  assert.equal(sqliRef.ok, false);
+  assert.equal(sqliRef.code, 'REF_BAD');
+
+  const badEmail = await call(chaos, 'profile:update', { email: 'not-an-email' });
+  assert.equal(badEmail.ok, false);
+  assert.equal(badEmail.code, 'BAD_EMAIL');
+
+  const badLocal = await call(chaos, 'room:local', { names: ["<b>A</b>", "B"], colors: ['x', 99, 0, 2], stake: -999 });
+  assert.equal(badLocal.ok, true, 'Invalid colors/stake safely coerced without crash');
+  await call(chaos, 'room:leave', {});
+
+  const badJoin = await call(chaos, 'room:join', { code: '000000' });
+  assert.equal(badJoin.ok, false);
+
+  const badMove = await call(chaos, 'game:move', { piece: null, moveId: 'abc', kind: {} });
+  assert.equal(badMove.ok, false);
+
+  // Deeply nested object rejected cleanly
+  let deep = { a: 1 };
+  for (let i = 0; i < 10; i++) deep = { nested: deep };
+  const deepRes = await call(chaos, 'profile:update', deep);
+  assert.equal(deepRes.ok, false);
+  assert.equal(deepRes.code, 'BAD_INPUT');
+
+  // 5. Account deletion removes player record immediately
+  const delRes = await call(chaos, 'account:delete', {});
+  assert.equal(delRes.ok, true);
+  chaos.close();
+});

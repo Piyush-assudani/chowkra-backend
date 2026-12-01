@@ -1,13 +1,31 @@
 import { createHash, randomInt } from 'node:crypto';
 
 /** Public id derived from the secret playerId token — safe to show other players. */
-export const publicId = (playerId) => createHash('sha256').update(String(playerId)).digest('hex').slice(0, 12);
+const publicIds = new Map(); // hashed on every snapshot otherwise
+export const publicId = (playerId) => {
+  let id = publicIds.get(playerId);
+  if (!id) {
+    id = createHash('sha256').update(String(playerId)).digest('hex').slice(0, 12);
+    if (publicIds.size >= 20_000) publicIds.clear();
+    publicIds.set(playerId, id);
+  }
+  return id;
+};
 import { GameError, createGame, endTimedGame, forfeit, move, roll, seatsFor } from '../game/engine.js';
 import { chooseMove } from '../game/bot.js';
 import { BOT_WIN_COINS, XP_LOSS, XP_WIN, potFor } from '../economy.js';
 
 const BOT_NAMES = ['Raju', 'Meena', 'Shyam', 'Gauri', 'Bholu', 'Chintu', 'Pinky', 'Munna'];
 const AVATARS = 8;
+
+// An error inside a timer callback would otherwise take the whole server (every table) down.
+const safely = (room, label, fn) => () => {
+  try {
+    fn();
+  } catch (err) {
+    console.error('[room %s] %s failed: %s', room.code, label, err?.stack ?? err);
+  }
+};
 
 /**
  * One table. Modes:
@@ -118,6 +136,8 @@ export class Room {
       }
       this.afterEvents(events);
     }
+    // A finished table has no forfeit flag to set, so mark leavers to free the room straight away.
+    if (this.status === 'ended') for (const m of mine) m.left = true;
     if (!this.humans.some((m) => !m.left) || this.humans.length === 0) this.destroy();
   }
 
@@ -144,9 +164,9 @@ export class Room {
     if (this.status === 'playing' && !this.humans.some((m) => m.connected)) {
       // Everyone is gone: keep the room a little for reconnects, then drop it.
       clearTimeout(this.emptyTimer);
-      this.emptyTimer = setTimeout(() => {
+      this.emptyTimer = setTimeout(safely(this, 'empty table', () => {
         if (!this.humans.some((m) => m.connected)) this.destroy();
-      }, 10 * 60_000);
+      }), 10 * 60_000);
     }
   }
 
@@ -176,7 +196,7 @@ export class Room {
     if (this.game.rules.timedSeconds > 0) {
       const ms = this.game.rules.timedSeconds * 1000;
       this.matchEndsAt = Date.now() + ms;
-      this.matchTimer = setTimeout(() => this.endByTimer(), ms);
+      this.matchTimer = setTimeout(safely(this, 'match timer', () => this.endByTimer()), ms);
     }
     this.afterEvents([{ type: 'start', seats: this.seats }, { type: 'turn', seat: this.game.turn }]);
   }
@@ -225,7 +245,7 @@ export class Room {
     this.broadcast(events);
     if (this.status === 'ended') {
       clearTimeout(this.endTimer);
-      this.endTimer = setTimeout(() => this.destroy(), 10 * 60_000);
+      this.endTimer = setTimeout(safely(this, 'cleanup', () => this.destroy()), 10 * 60_000);
     }
   }
 
@@ -265,11 +285,11 @@ export class Room {
       this.deadline = null;
       // Natural human-like pause so opponent rolls and piece choices are easy to follow.
       const thinkMs = 520 + randomInt(360);
-      this.timer = setTimeout(() => this.autoAct(false), animMs + thinkMs);
+      this.timer = setTimeout(safely(this, 'bot turn', () => this.autoAct(false)), animMs + thinkMs);
     } else {
       const ms = this.game.rules.turnSeconds * 1000 + animMs;
       this.deadline = Date.now() + ms;
-      this.timer = setTimeout(() => this.autoAct(true), ms);
+      this.timer = setTimeout(safely(this, 'turn timeout', () => this.autoAct(true)), ms);
     }
   }
 
@@ -286,8 +306,14 @@ export class Room {
         ? roll(this.game, seat)
         : move(this.game, seat, chooseMove(this.game, seat));
       this.afterEvents(events.map((e) => ({ ...e, auto: true })));
+      this.autoFailures = 0;
     } catch (err) {
       console.error('[room %s] auto-act failed', this.code, err);
+      // Retry a few times so the table never freezes; give up on a table that cannot recover.
+      this.autoFailures = (this.autoFailures ?? 0) + 1;
+      if (this.autoFailures > 3) return this.destroy();
+      this.clearTurnTimer();
+      this.timer = setTimeout(safely(this, 'retry', () => this.autoAct(false)), 2000);
     }
   }
 

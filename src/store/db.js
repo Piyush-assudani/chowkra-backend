@@ -491,8 +491,13 @@ export class Store {
   }
 
   recordAudit(actorId, action, targetId = '', details = {}, ip = '') {
-    this.stmt('INSERT INTO audit_logs (actor_id, action, target_id, details_json, ip, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(actorId, action, targetId, JSON.stringify(details).slice(0, 2000), ip, Date.now());
+    try {
+      this.stmt('INSERT INTO audit_logs (actor_id, action, target_id, details_json, ip, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(String(actorId).slice(0, 64), String(action).slice(0, 64), String(targetId).slice(0, 64), JSON.stringify(details).slice(0, 2000), String(ip).slice(0, 64), Date.now());
+      this.stmt('DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 2000)').run();
+    } catch {
+      // avoid breaking admin workflow if audit write fails
+    }
   }
 
   recentAudits(limit = 50) {

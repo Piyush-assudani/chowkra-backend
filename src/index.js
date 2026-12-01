@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import express from 'express';
@@ -20,14 +21,29 @@ import {
   cleanEmail,
   cleanName,
   getClientIp,
-  parseAllowedOrigins,
   resolveJwtSecret,
   securityHeaders,
   signJwt,
   verifyJwt,
 } from './infra/security.js';
 
+const envInt = (name, fallback) => {
+  const n = Number(process.env[name]);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+};
+
 export function createServer({ dbPath, corsOrigins } = {}) {
+  // Many real players share one IP (mobile carrier NAT, reverse proxy), so per-IP caps must be generous.
+  const limits = {
+    connPerIp: envInt('MAX_CONN_PER_IP', 1000),
+    connPerIpPerMin: envInt('MAX_NEW_CONN_PER_IP_PER_MIN', 600),
+    httpPerIpPerMin: envInt('MAX_HTTP_PER_IP_PER_MIN', 600),
+    helloPerIpPerMin: envInt('MAX_HELLO_PER_IP_PER_MIN', 600),
+    // Whole-server ceiling: past this we refuse politely instead of running out of memory.
+    connections: envInt('MAX_CONNECTIONS', 8000),
+  };
+  const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+  loopDelay.enable();
   const store = new Store(dbPath);
   const effectivePath = dbPath ?? process.env.DB_PATH ?? 'data/chowkra.db';
   const jwtSecret = resolveJwtSecret(effectivePath);
@@ -39,12 +55,6 @@ export function createServer({ dbPath, corsOrigins } = {}) {
     onError: (job, err) => store.recordError('error', 'JOB_FAILED', `${job}: ${err.message}`),
   });
 
-  const allowedOrigins = corsOrigins ? new Set(corsOrigins) : parseAllowedOrigins();
-  const isOriginAllowed = (origin) => {
-    if (!origin) return true; // native mobile / CLI clients
-    return allowedOrigins.has(origin);
-  };
-
   const app = express();
   app.disable('x-powered-by');
   app.use(securityHeaders);
@@ -53,11 +63,12 @@ export function createServer({ dbPath, corsOrigins } = {}) {
     if (limiter.isBlocked(ip)) {
       return res.status(403).json({ ok: false, code: 'IP_BLOCKED', message: 'Temporarily blocked' });
     }
-    if (!limiter.allow('http', ip, 180, 60_000, { ipForBlock: ip, autoBlockStrikes: 10 })) {
+    if (!limiter.allow('http', ip, limits.httpPerIpPerMin, 60_000, { ipForBlock: ip, autoBlockStrikes: 10 })) {
       return res.status(429).json({ ok: false, code: 'RATE_LIMITED', message: 'Too many requests' });
     }
+    // No restrictive CORS blocking: allow any requesting browser origin cleanly while avoiding blind '*' without Origin.
     const origin = req.headers.origin;
-    if (origin && allowedOrigins.has(origin)) {
+    if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
@@ -78,20 +89,26 @@ export function createServer({ dbPath, corsOrigins } = {}) {
   server.on('connection', (sock) => sock.setNoDelay(true));
   const io = new Server(server, {
     maxHttpBufferSize: 16 * 1024,
-    pingInterval: 10_000,
-    pingTimeout: 8_000,
+    cors: { origin: true, methods: ['GET', 'POST'] },
+    // Tolerate brief stalls on weak mobile networks instead of dropping the player.
+    pingInterval: 15_000,
+    pingTimeout: 20_000,
     allowRequest: (req, cb) => {
       const ip = getClientIp(req);
       if (limiter.isBlocked(ip)) return cb('Temporarily blocked', false);
-      if (!limiter.allow('ws_connect', ip, 60, 60_000, { ipForBlock: ip })) return cb('Rate limited', false);
-      const origin = req.headers.origin;
-      if (origin && !isOriginAllowed(origin)) return cb('Origin not allowed', false);
+      if (!limiter.allow('ws_connect', ip, limits.connPerIpPerMin, 60_000, { ipForBlock: ip })) return cb('Rate limited', false);
       cb(null, true);
     },
   });
 
   const emit = (room, event, payload) => io.to(`room:${room.code}`).emit(event, payload);
   const sockets = new Map(); // playerId -> Set<socket>
+  // Drop empty entries, otherwise the map grows with every player who ever connected.
+  const forgetSocket = (playerId, socket) => {
+    const set = sockets.get(playerId);
+    set?.delete(socket);
+    if (set && !set.size) sockets.delete(playerId);
+  };
   const getCachedUser = (playerId) => {
     const key = `u:${playerId}`;
     let u = cache.get(key);
@@ -144,6 +161,9 @@ export function createServer({ dbPath, corsOrigins } = {}) {
     res.json({
       ok: true,
       ...rooms.stats(),
+      connections: io.engine.clientsCount,
+      memoryMB: Math.round(process.memoryUsage.rss() / 1048576),
+      loopDelayP99Ms: Math.round(loopDelay.percentile(99) / 1e6) || 0,
       cache: cache.stats(),
       queue: queue.stats(),
     }));
@@ -157,7 +177,8 @@ export function createServer({ dbPath, corsOrigins } = {}) {
     const ip = getClientIp(socket);
     if (limiter.isBlocked(ip)) return next(new Error('IP_BLOCKED'));
     const count = ipConnCount.get(ip) ?? 0;
-    if (count >= 25) return next(new Error('TOO_MANY_CONNECTIONS'));
+    if (count >= limits.connPerIp) return next(new Error('TOO_MANY_CONNECTIONS'));
+    if (io.of('/').sockets.size >= limits.connections) return next(new Error('SERVER_BUSY'));
     ipConnCount.set(ip, count + 1);
     socket.on('disconnect', () => {
       const cur = (ipConnCount.get(ip) ?? 1) - 1;
@@ -182,11 +203,17 @@ export function createServer({ dbPath, corsOrigins } = {}) {
       }
     };
 
-    const guard = (fn, { limit = 60, windowMs = 10_000, bucket = 'evt' } = {}) => (data = {}, ack) => {
+    const guard = (fn, { limit = 60, ipLimit = limit, windowMs = 10_000, bucket = 'evt' } = {}) => (data = {}, ack) => {
       try {
         if (typeof data === 'function') [ack, data] = [data, {}];
         const key = me?.playerId ?? ip;
-        if (!limiter.allow(bucket, key, limit, windowMs, { ipForBlock: ip, autoBlockStrikes: 12 })) {
+        // A signed-in player is throttled alone; blocking their IP would also lock out everyone sharing it.
+        const allowed = me
+          ? limiter.allow(bucket, key, limit, windowMs)
+          : limiter.allow(bucket, key, ipLimit, windowMs, { ipForBlock: ip, autoBlockStrikes: 12 });
+        // Account creation stays capped per IP even though each new guest is a new "player".
+        const helloOk = bucket !== 'hello' || limiter.allow('hello_ip', ip, ipLimit, windowMs);
+        if (!allowed || !helloOk) {
           throw new GameError('RATE_LIMITED', 'Too many actions — slow down a moment');
         }
         try {
@@ -234,7 +261,7 @@ export function createServer({ dbPath, corsOrigins } = {}) {
       const u = Object.keys(fields).length ? store.update(id, fields) : user;
       cache.set(`u:${id}`, u, 5_000);
 
-      if (me && me.playerId !== id) sockets.get(me.playerId)?.delete(socket);
+      if (me && me.playerId !== id) forgetSocket(me.playerId, socket);
       me = { playerId: id, name: u.name, avatar: u.avatar, socketId: socket.id };
       if (!sockets.has(id)) sockets.set(id, new Set());
       sockets.get(id).add(socket);
@@ -251,7 +278,7 @@ export function createServer({ dbPath, corsOrigins } = {}) {
         profile: publicProfile(u, store),
         room: room ? room.snapshot() : null,
       });
-    }, { bucket: 'hello', limit: 20, windowMs: 60_000 }));
+    }, { bucket: 'hello', limit: 20, ipLimit: limits.helloPerIpPerMin, windowMs: 60_000 }));
 
     socket.on('profile:get', guard((_d, ack) => {
       const u = store.get(me.playerId);
@@ -294,27 +321,29 @@ export function createServer({ dbPath, corsOrigins } = {}) {
     };
 
     socket.on('reward:spin', guard(({ reqId }, ack) => {
-      const r = spin(store, me.playerId, Date.now(), reqId, cache);
+      const r = spin(store, me.playerId, Date.now(), safeReqId(reqId), cache);
       ok(ack, { ...r, profile: rewardProfile() });
     }, { bucket: 'reward', limit: 20, windowMs: 60_000 }));
 
     socket.on('reward:spinDouble', guard(({ reqId }, ack) => {
-      const r = spinDouble(store, me.playerId, Date.now(), reqId, cache);
+      const r = spinDouble(store, me.playerId, Date.now(), safeReqId(reqId), cache);
       ok(ack, { ...r, profile: rewardProfile() });
     }, { bucket: 'reward', limit: 20, windowMs: 60_000 }));
 
     socket.on('reward:daily', guard(({ reqId }, ack) => {
-      const r = claimDaily(store, me.playerId, new Date(), reqId, cache);
+      const r = claimDaily(store, me.playerId, new Date(), safeReqId(reqId), cache);
       ok(ack, { ...r, profile: rewardProfile() });
     }, { bucket: 'reward', limit: 20, windowMs: 60_000 }));
 
     socket.on('reward:ad', guard(({ reqId }, ack) => {
-      const r = adReward(store, me.playerId, reqId, cache);
+      const r = adReward(store, me.playerId, safeReqId(reqId), cache);
       ok(ack, { ...r, profile: rewardProfile() });
     }, { bucket: 'reward', limit: 20, windowMs: 60_000 }));
 
     socket.on('reward:referral', guard(({ code, reqId }, ack) => {
-      const r = applyReferral(store, me.playerId, code, reqId, cache);
+      const cleanCode = typeof code === 'string' ? code.trim().toUpperCase().slice(0, 16) : '';
+      if (!cleanCode) throw new GameError('REF_BAD', 'Enter a referral code');
+      const r = applyReferral(store, me.playerId, cleanCode, safeReqId(reqId), cache);
       ok(ack, { ...r, profile: rewardProfile() });
     }, { bucket: 'reward', limit: 10, windowMs: 60_000 }));
 
@@ -353,8 +382,10 @@ export function createServer({ dbPath, corsOrigins } = {}) {
     socket.on('room:local', guard(({ names, rules, variant, colors }, ack) => {
       const list = Array.isArray(names) ? names.slice(0, 4).map(cleanName) : [];
       if (list.length < 2) throw new GameError('BAD_PLAYERS', 'Need 2–4 names');
-      const safeColors = Array.isArray(colors) ? colors.map((c) => Number(c)) : null;
-      enter(rooms.passAndPlay(me, list, safeRules(rules), safeVariant(variant), safeColors), ack);
+      const safeColors = Array.isArray(colors)
+        ? colors.slice(0, 4).map((c) => safeColor(Number(c))).filter((c) => c !== undefined)
+        : null;
+      enter(rooms.passAndPlay(me, list, safeRules(rules), safeVariant(variant), safeColors?.length ? safeColors : null), ack);
     }, { bucket: 'room', limit: 30, windowMs: 60_000 }));
     socket.on('room:start', guard((_d, ack) => {
       const room = rooms.roomOf(me.playerId);
@@ -404,14 +435,20 @@ export function createServer({ dbPath, corsOrigins } = {}) {
 
     socket.on('disconnect', () => {
       if (!me) return;
-      sockets.get(me.playerId)?.delete(socket);
-      const room = rooms.roomOf(me.playerId);
-      const member = room?.memberByPlayer(me.playerId);
-      if (room && member && member.socketId === socket.id) room.disconnected(me.playerId);
+      try {
+        forgetSocket(me.playerId, socket);
+        const room = rooms.roomOf(me.playerId);
+        const member = room?.memberByPlayer(me.playerId);
+        if (room && member && member.socketId === socket.id) room.disconnected(me.playerId);
+      } catch (err) {
+        console.error('[disconnect] %s', err?.stack ?? err);
+      }
     });
   });
 
   const close = () => {
+    loopDelay.disable();
+    rooms.shutdown();
     backup.stop();
     cache.close();
     io.close();
@@ -422,6 +459,11 @@ export function createServer({ dbPath, corsOrigins } = {}) {
   return { app, server, io, rooms, store, cache, backup, queue, limiter, jwtSecret, close };
 }
 
+const safeReqId = (v) => {
+  if (typeof v !== 'string') return null;
+  const s = v.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  return s || null;
+};
 const safeColor = (c) => (Number.isInteger(c) && c >= 0 && c < 4 ? c : undefined);
 const safeVariant = (v) => (Object.hasOwn(VARIANTS, v) ? v : 'classic');
 const safeStake = (v) => (STAKES.includes(Number(v)) ? Number(v) : 0);

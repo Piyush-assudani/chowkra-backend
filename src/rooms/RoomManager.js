@@ -6,6 +6,7 @@ import { VARIANTS } from '../game/rules.js';
 const QUICK_MATCH_WAIT_MS = Number(process.env.QUICK_MATCH_WAIT_MS ?? 30_000);
 // Server-wide rule overrides, e.g. RULES_OVERRIDE='{"entryRolls":[1,2,3,4,8]}'
 const SERVER_RULES = process.env.RULES_OVERRIDE ? JSON.parse(process.env.RULES_OVERRIDE) : {};
+const MAX_ROOMS = Number(process.env.MAX_ROOMS) || 5000;
 
 export class RoomManager {
   constructor(emit, { store = null, onProfile = null, onCacheInvalidate = null } = {}) {
@@ -26,6 +27,7 @@ export class RoomManager {
 
   create(mode, maxPlayers, rules, stake = 0, variant = 'classic', firstColor = null, seats = null) {
     if (![2, 3, 4].includes(maxPlayers)) throw new GameError('BAD_PLAYERS', 'Players must be 2, 3 or 4');
+    if (this.rooms.size >= MAX_ROOMS) throw new GameError('SERVER_BUSY', 'Server is full right now, please try again in a minute');
     const room = new Room({
       code: this.newCode(),
       mode,
@@ -155,6 +157,11 @@ export class RoomManager {
     this.playerRoom.set(player.playerId, room.code);
     room.start();
     return room;
+  }
+
+  /** Stops every room timer (server shutdown). */
+  shutdown() {
+    for (const room of [...this.rooms.values()]) room.destroy();
   }
 
   stats() {
