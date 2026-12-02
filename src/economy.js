@@ -2,6 +2,7 @@
 // transactions with optional idempotency keys to guarantee zero double-spend under heavy concurrency.
 import { randomInt } from 'node:crypto';
 import { GameError } from './game/engine.js';
+import { parseEquipped, parseOwned } from './shop.js';
 
 export const SPIN_COOLDOWN_MS = Number(process.env.SPIN_COOLDOWN_MS ?? 24 * 3600_000);
 export const SPIN_DOUBLE_WINDOW_MS = 10 * 60_000;
@@ -117,6 +118,8 @@ export function publicProfile(u, store, now = Date.now()) {
     dailyNextCoins: daily.nextCoins,
     adsLeftToday: Math.max(0, AD_REWARDS_PER_DAY - (u.ad_day === today(new Date(now)) ? u.ad_count : 0)),
     rank: store?.rankOf(u.player_id, 'all')?.rank ?? null,
+    ownedItems: parseOwned(u.owned_items),
+    equipped: parseEquipped(u.equipped_json),
   };
 }
 

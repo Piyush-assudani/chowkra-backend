@@ -392,7 +392,8 @@ export function legalMoves(state, seat, value) {
         const pair = [pcs[0], pcs[1]];
         const res = resolveStep(from, value / 2, player, rules, spec, ghar, trapIdx, 2);
         pushGroupInnerMove(pair, from, 'pair_soft', res);
-        pushBind(pair, from, 'pair_pakka');
+        // Binding Pakka Double is strictly allowed on exact roll 2 (not 4 or 8).
+        if (value === 2) pushBind(pair, from, 'pair_pakka');
       }
 
       // Same as double: when 3 pieces share an inner-ring square on roll 3 (value % 3 === 0), allow Soft Triple or Bind Pakka Triple

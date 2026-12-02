@@ -66,6 +66,8 @@ export class Store {
         banned_until INTEGER NOT NULL DEFAULT 0,
         ban_reason  TEXT NOT NULL DEFAULT '',
         app_version TEXT NOT NULL DEFAULT '',
+        owned_items TEXT NOT NULL DEFAULT '["dice:classic","tokens:classic","boards:classic"]',
+        equipped_json TEXT NOT NULL DEFAULT '{"dice":"classic","tokens":"classic","boards":"classic"]',
         created_at  INTEGER NOT NULL,
         updated_at  INTEGER NOT NULL DEFAULT 0
       );
@@ -162,6 +164,8 @@ export class Store {
       ['users', 'banned_until INTEGER NOT NULL DEFAULT 0'],
       ['users', "ban_reason TEXT NOT NULL DEFAULT ''"],
       ['users', "app_version TEXT NOT NULL DEFAULT ''"],
+      ['users', "owned_items TEXT NOT NULL DEFAULT '[\"dice:classic\",\"tokens:classic\",\"boards:classic\"]'"],
+      ['users', "equipped_json TEXT NOT NULL DEFAULT '{\"dice\":\"classic\",\"tokens\":\"classic\",\"boards\":\"classic\"}'"],
       ['users', 'updated_at INTEGER NOT NULL DEFAULT 0'],
       ['users', "google_sub TEXT NOT NULL DEFAULT ''"],
       ['transactions', 'balance_after INTEGER NOT NULL DEFAULT 0'],
@@ -443,6 +447,11 @@ export class Store {
 
   setReferredBy(playerId, code) {
     this.stmt('UPDATE users SET referred_by = ?, updated_at = ? WHERE player_id = ?').run(code, Date.now(), playerId);
+  }
+
+  saveCosmetics(playerId, ownedItemsJson, equippedJson) {
+    this.stmt('UPDATE users SET owned_items = ?, equipped_json = ?, updated_at = ? WHERE player_id = ?')
+      .run(ownedItemsJson, equippedJson, Date.now(), playerId);
   }
   leaderboard(period = 'all', limit = 50) {
     const cap = Math.min(100, Math.max(1, limit));

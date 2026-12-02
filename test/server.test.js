@@ -571,3 +571,36 @@ test('hello with an empty token starts a fresh guest even if the handshake had a
   assert.notEqual(fresh.profile.userId, h.profile.userId);
   b.close();
 });
+
+test('cosmetics store: atomic coin purchases, idempotency burst, equip guard & insufficient-funds check', async () => {
+  const s = client('10.9.0.9');
+  const h = await call(s, 'hello', { name: 'Shopper' });
+  assert.equal(h.profile.coins, 500);
+  assert.deepEqual(h.profile.equipped, { dice: 'classic', tokens: 'classic', boards: 'classic' });
+
+  // Unowned equip denied cleanly
+  const unownedEquip = await call(s, 'shop:equip', { itemId: 'boards:emerald' });
+  assert.equal(unownedEquip.ok, false);
+  assert.equal(unownedEquip.code, 'NOT_OWNED');
+
+  // Burst 20 concurrent buy clicks with same reqId for a 300-coin item -> deducts ONCE
+  const buys = await Promise.all(
+    Array.from({ length: 20 }, () => call(s, 'shop:buy', { itemId: 'dice:white_curl', reqId: 'buy-curl-1' })),
+  );
+  assert.ok(buys.every((r) => r.ok));
+  const profAfter = await call(s, 'profile:get', {});
+  assert.equal(profAfter.profile.coins, 200);
+  assert.equal(profAfter.profile.equipped.dice, 'white_curl');
+  assert.ok(profAfter.profile.ownedItems.includes('dice:white_curl'));
+
+  // Buying more expensive 900-coin board with only 200 coins fails cleanly without balance drift
+  const tooPoor = await call(s, 'shop:buy', { itemId: 'boards:obsidian', reqId: 'buy-obs-1' });
+  assert.equal(tooPoor.ok, false);
+  assert.equal(tooPoor.code, 'NOT_ENOUGH_COINS');
+
+  // Switch back to classic dice cleanly
+  const eqClassic = await call(s, 'shop:equip', { itemId: 'dice:classic' });
+  assert.equal(eqClassic.ok, true);
+  assert.equal(eqClassic.profile.equipped.dice, 'classic');
+  s.close();
+});

@@ -8,6 +8,7 @@ import { Server } from 'socket.io';
 import { GameError } from './game/engine.js';
 import { VARIANTS } from './game/rules.js';
 import { DAILY_REWARDS, QUICK_CHATS, SPIN_PRIZES, STAKES, adReward, applyReferral, claimDaily, publicProfile, spin, spinDouble } from './economy.js';
+import { SHOP_ITEMS, buyShopItem, equipShopItem } from './shop.js';
 
 const GOOGLE_CLIENT_IDS = (process.env.GOOGLE_CLIENT_IDS ?? '').split(',').map((x) => x.trim()).filter(Boolean);
 
@@ -160,6 +161,7 @@ export function createServer({ dbPath, corsOrigins } = {}) {
         quickChats: QUICK_CHATS,
         variants: ['classic', 'quick', 'quick4', 'blitz'],
         boardSize: 5,
+        shopItems: SHOP_ITEMS,
       };
       cache.set('cfg', cfg, 60_000);
     }
@@ -168,7 +170,7 @@ export function createServer({ dbPath, corsOrigins } = {}) {
   });
 
   const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
-  const brandName = cleanName(process.env.COMPANY_NAME ?? 'Chowkra Interactive') || 'Chowkra Interactive';
+  const brandName = cleanName(process.env.COMPANY_NAME ?? 'Chauwa Astha') || 'Chauwa Astha';
   const supportMail = cleanEmail(process.env.SUPPORT_EMAIL ?? '') || '';
   const renderLegal = (file) =>
     readFileSync(fileURLToPath(new URL(`../public/${file}`, import.meta.url)), 'utf8')
@@ -394,6 +396,20 @@ export function createServer({ dbPath, corsOrigins } = {}) {
       const r = applyReferral(store, me.playerId, cleanCode, safeReqId(reqId), cache);
       ok(ack, { ...r, profile: rewardProfile() });
     }, { bucket: 'reward', limit: 10, windowMs: 60_000 }));
+
+    socket.on('shop:buy', guard(({ itemId, reqId }, ack) => {
+      const cleanId = typeof itemId === 'string' ? itemId.trim().slice(0, 40) : '';
+      if (!cleanId) throw new GameError('BAD_ITEM', 'Store item not found');
+      const r = buyShopItem(store, me.playerId, cleanId, safeReqId(reqId), cache);
+      ok(ack, { ...r, profile: rewardProfile() });
+    }, { bucket: 'shop', limit: 25, windowMs: 60_000 }));
+
+    socket.on('shop:equip', guard(({ itemId }, ack) => {
+      const cleanId = typeof itemId === 'string' ? itemId.trim().slice(0, 40) : '';
+      if (!cleanId) throw new GameError('BAD_ITEM', 'Store item not found');
+      const r = equipShopItem(store, me.playerId, cleanId, cache);
+      ok(ack, { ...r, profile: rewardProfile() });
+    }, { bucket: 'shop', limit: 40, windowMs: 60_000 }));
 
     socket.on('leaderboard', guard(({ period }, ack) => {
       const p = ['all', 'week', 'month'].includes(period) ? period : 'all';

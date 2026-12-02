@@ -86,8 +86,10 @@ test('video rules (20.13.14 & 14.19.34): Pakka Judwa only in inner ring, moves o
   assert.ok(!outerMv.some((m) => m.kind === 'pair_soft'), 'pair_soft NOT allowed on outer ring');
   assert.ok(!outerMv.some((m) => m.kind === 'pair_pakka'), 'pair_pakka NOT allowed on outer ring');
 
-  // Inner ring (index 17 -> 18): both pair_soft and pair_pakka offered
+  // Inner ring (index 17 -> 18): roll 2 offers both pair_soft and pair_pakka; rolls 4 and 8 NEVER offer pair_pakka
   g.players[0].pieces = [17, 17, 1, 0];
+  assert.ok(!legalMoves(g, 0, 4).some((m) => m.kind === 'pair_pakka'), 'roll 4 must NOT bind Pakka Double');
+  assert.ok(!legalMoves(g, 0, 8).some((m) => m.kind === 'pair_pakka'), 'roll 8 must NOT bind Pakka Double');
   const mv2 = legalMoves(g, 0, 2);
   const pakkaChoice = mv2.find((m) => m.kind === 'pair_pakka');
   const softChoice = mv2.find((m) => m.kind === 'pair_soft');
