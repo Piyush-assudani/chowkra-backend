@@ -8,6 +8,8 @@ export const SPIN_COOLDOWN_MS = Number(process.env.SPIN_COOLDOWN_MS ?? 24 * 3600
 export const SPIN_DOUBLE_WINDOW_MS = 10 * 60_000;
 export const AD_REWARD = 50;
 export const AD_REWARDS_PER_DAY = 10;
+export const AD_SPINS_PER_DAY = 5;
+export const GOOGLE_SIGNUP_BONUS = 300;
 export const REFERRAL_BONUS = 200;
 export const XP_WIN = 30;
 export const XP_LOSS = 10;
@@ -109,9 +111,11 @@ export function publicProfile(u, store, now = Date.now()) {
     referralCount: store?.referralCount?.(u.referral) ?? 0,
     referralBonus: REFERRAL_BONUS,
     googleLinked: Boolean(u.google_sub),
+    googleBonusClaimed: Boolean(u.google_bonus_claimed),
     nextSpinAt: u.last_spin ? u.last_spin + SPIN_COOLDOWN_MS : 0,
     canDoubleSpin,
     lastSpinCoins: canDoubleSpin ? u.last_spin_coins : 0,
+    spinAdLeftToday: Math.max(0, AD_SPINS_PER_DAY - (u.ad_spin_day === today(new Date(now)) ? (u.ad_spin_count ?? 0) : 0)),
     dailyClaimed: daily.claimedToday,
     dailyStreak: daily.streak,
     dailyNextDay: daily.nextDay,
@@ -130,20 +134,38 @@ export function spin(store, playerId, now = Date.now(), idempotencyKey = null, c
     if (u.last_spin && now - u.last_spin < SPIN_COOLDOWN_MS) {
       throw new GameError('SPIN_WAIT', 'Come back later for your next spin');
     }
-    const total = SPIN_PRIZES.reduce((a, p) => a + p.weight, 0);
-    let roll = randomInt(total);
-    let index = 0;
-    for (; index < SPIN_PRIZES.length; index++) {
-      roll -= SPIN_PRIZES[index].weight;
-      if (roll < 0) break;
-    }
-    const prize = SPIN_PRIZES[index].coins;
-    store.setSpin(playerId, now, prize);
-    store.addCoins(playerId, prize, 'spin', idempotencyKey ?? '');
-    return { index, coins: prize, canDouble: true };
+    const { index, coins } = _pickSpinPrize();
+    store.setSpin(playerId, now, coins);
+    store.addCoins(playerId, coins, 'spin', idempotencyKey ?? '');
+    return { index, coins, canDouble: true };
   });
   cache?.delPrefix('lb:');
   return res;
+}
+
+export function spinByAd(store, playerId, now = Date.now(), idempotencyKey = null, cache = null) {
+  const res = store.runIdempotent(idempotencyKey, playerId, 'spin_ad', () => {
+    const r = store.bumpSpinAdAtomic(playerId, today(new Date(now)), AD_SPINS_PER_DAY, 1500, now);
+    if (r.error === 'NO_USER') throw new GameError('NO_USER', 'Unknown player');
+    if (r.error === 'AD_TOO_FAST') throw new GameError('AD_TOO_FAST', 'Please wait a moment between video spins');
+    if (r.error === 'AD_SPIN_LIMIT') throw new GameError('AD_SPIN_LIMIT', 'Daily ad spins used up — come back tomorrow');
+    const { index, coins } = _pickSpinPrize();
+    store.addCoins(playerId, coins, 'spin_ad', idempotencyKey ?? '');
+    return { index, coins, left: AD_SPINS_PER_DAY - r.count };
+  });
+  cache?.delPrefix('lb:');
+  return res;
+}
+
+function _pickSpinPrize() {
+  const total = SPIN_PRIZES.reduce((a, p) => a + p.weight, 0);
+  let roll = randomInt(total);
+  let index = 0;
+  for (; index < SPIN_PRIZES.length; index++) {
+    roll -= SPIN_PRIZES[index].weight;
+    if (roll < 0) break;
+  }
+  return { index, coins: SPIN_PRIZES[index].coins };
 }
 
 export function spinDouble(store, playerId, now = Date.now(), idempotencyKey = null, cache = null) {

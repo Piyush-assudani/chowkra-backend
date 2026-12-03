@@ -604,3 +604,22 @@ test('cosmetics store: atomic coin purchases, idempotency burst, equip guard & i
   assert.equal(eqClassic.profile.equipped.dice, 'classic');
   s.close();
 });
+
+test('rewarded-ad extra spin & one-time Google signup bonus are atomic and capped', async () => {
+  const s = client('10.9.0.10');
+  const h = await call(s, 'hello', { name: 'SpinAdUser' });
+  const pid = srv.store.stmt('SELECT player_id FROM users WHERE user_id = ?').get(h.profile.userId).player_id;
+
+  // Google bonus awards 300 coins once and cannot be re-claimed
+  const b1 = srv.store.claimGoogleBonusAtomic(pid, 'sub-test-1', 300);
+  const b2 = srv.store.claimGoogleBonusAtomic(pid, 'sub-test-1', 300);
+  assert.equal(b1, 300);
+  assert.equal(b2, 0);
+
+  // Rewarded ad spin works even with same reqId burst & respects daily limit
+  const burst = await Promise.all(Array.from({ length: 10 }, () => call(s, 'reward:spinAd', { reqId: 'spinad-same-1' })));
+  assert.ok(burst.every((r) => r.ok));
+  const prof = await call(s, 'profile:get', {});
+  assert.equal(prof.profile.spinAdLeftToday, 4);
+  s.close();
+});

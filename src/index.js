@@ -7,7 +7,7 @@ import express from 'express';
 import { Server } from 'socket.io';
 import { GameError } from './game/engine.js';
 import { VARIANTS } from './game/rules.js';
-import { DAILY_REWARDS, QUICK_CHATS, SPIN_PRIZES, STAKES, adReward, applyReferral, claimDaily, publicProfile, spin, spinDouble } from './economy.js';
+import { DAILY_REWARDS, GOOGLE_SIGNUP_BONUS, QUICK_CHATS, SPIN_PRIZES, STAKES, adReward, applyReferral, claimDaily, publicProfile, spin, spinByAd, spinDouble } from './economy.js';
 import { SHOP_ITEMS, buyShopItem, equipShopItem } from './shop.js';
 
 const GOOGLE_CLIENT_IDS = (process.env.GOOGLE_CLIENT_IDS ?? '').split(',').map((x) => x.trim()).filter(Boolean);
@@ -356,6 +356,11 @@ export function createServer({ dbPath, corsOrigins } = {}) {
       ok(ack, { ...r, profile: rewardProfile() });
     }, { bucket: 'reward', limit: 20, windowMs: 60_000 }));
 
+    socket.on('reward:spinAd', guard(({ reqId }, ack) => {
+      const r = spinByAd(store, me.playerId, Date.now(), safeReqId(reqId), cache);
+      ok(ack, { ...r, profile: rewardProfile() });
+    }, { bucket: 'reward', limit: 20, windowMs: 60_000 }));
+
     socket.on('reward:daily', guard(({ reqId }, ack) => {
       const r = claimDaily(store, me.playerId, new Date(), safeReqId(reqId), cache);
       ok(ack, { ...r, profile: rewardProfile() });
@@ -380,10 +385,14 @@ export function createServer({ dbPath, corsOrigins } = {}) {
           } else {
             target = store.linkGoogle(me.playerId, g.sub, g.email);
           }
+          const bonus = store.claimGoogleBonusAtomic(target.player_id, g.sub, GOOGLE_SIGNUP_BONUS);
+          if (bonus > 0) target = store.get(target.player_id);
           cache.del?.(`u:${target.player_id}`);
+          cache.delPrefix?.('lb:');
           ok(ack, {
             token: signJwt({ sub: target.player_id, uid: target.user_id }, jwtSecret),
             switched: target.player_id !== me.playerId,
+            bonus,
             profile: publicProfile(target, store),
           });
         })

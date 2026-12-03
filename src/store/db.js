@@ -63,6 +63,10 @@ export class Store {
         ad_day      TEXT NOT NULL DEFAULT '',
         ad_count    INTEGER NOT NULL DEFAULT 0,
         last_ad_at  INTEGER NOT NULL DEFAULT 0,
+        ad_spin_day TEXT NOT NULL DEFAULT '',
+        ad_spin_count INTEGER NOT NULL DEFAULT 0,
+        last_ad_spin_at INTEGER NOT NULL DEFAULT 0,
+        google_bonus_claimed INTEGER NOT NULL DEFAULT 0,
         banned_until INTEGER NOT NULL DEFAULT 0,
         ban_reason  TEXT NOT NULL DEFAULT '',
         app_version TEXT NOT NULL DEFAULT '',
@@ -168,6 +172,10 @@ export class Store {
       ['users', "equipped_json TEXT NOT NULL DEFAULT '{\"dice\":\"classic\",\"tokens\":\"classic\",\"boards\":\"classic\"}'"],
       ['users', 'updated_at INTEGER NOT NULL DEFAULT 0'],
       ['users', "google_sub TEXT NOT NULL DEFAULT ''"],
+      ['users', "ad_spin_day TEXT NOT NULL DEFAULT ''"],
+      ['users', 'ad_spin_count INTEGER NOT NULL DEFAULT 0'],
+      ['users', 'last_ad_spin_at INTEGER NOT NULL DEFAULT 0'],
+      ['users', 'google_bonus_claimed INTEGER NOT NULL DEFAULT 0'],
       ['transactions', 'balance_after INTEGER NOT NULL DEFAULT 0'],
       ['transactions', "ref_id TEXT NOT NULL DEFAULT ''"],
     ]) {
@@ -422,6 +430,32 @@ export class Store {
       this.stmt('UPDATE users SET ad_day = ?, ad_count = ?, last_ad_at = ?, updated_at = ? WHERE player_id = ?')
         .run(day, count, now, now, playerId);
       return { count };
+    });
+  }
+
+  bumpSpinAdAtomic(playerId, day, maxPerDay, minGapMs = 1500, now = Date.now()) {
+    return this.withTx(() => {
+      const u = this.get(playerId);
+      if (!u) return { error: 'NO_USER' };
+      if (u.last_ad_spin_at && now - u.last_ad_spin_at < minGapMs) return { error: 'AD_TOO_FAST' };
+      const count = u.ad_spin_day === day ? u.ad_spin_count + 1 : 1;
+      if (count > maxPerDay) return { error: 'AD_SPIN_LIMIT' };
+      this.stmt('UPDATE users SET ad_spin_day = ?, ad_spin_count = ?, last_ad_spin_at = ?, updated_at = ? WHERE player_id = ?')
+        .run(day, count, now, now, playerId);
+      return { count };
+    });
+  }
+
+  claimGoogleBonusAtomic(playerId, googleSub, bonusAmount) {
+    if (!bonusAmount || bonusAmount <= 0) return 0;
+    return this.withTx(() => {
+      const u = this.get(playerId);
+      if (!u || u.google_bonus_claimed) return 0;
+      const r = this.stmt('UPDATE users SET google_bonus_claimed = 1, updated_at = ? WHERE player_id = ? AND google_bonus_claimed = 0')
+        .run(Date.now(), playerId);
+      if (r.changes === 0) return 0;
+      this.addCoins(playerId, bonusAmount, 'google_bonus', String(googleSub ?? ''));
+      return bonusAmount;
     });
   }
 
